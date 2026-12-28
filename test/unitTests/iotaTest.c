@@ -132,6 +132,13 @@ static int subscribe(struct mosquitto* m, int* mid, const char* topic, int qos)
 {
   (void) m;
   (void) mid;
+
+  int state;                                          // called by onConnect: its thread is not to be cancelled in there
+
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state);
+  pthread_setcancelstate(state, NULL);
+  COR_CHECK_INT(state, PTHREAD_CANCEL_DISABLE);
+
   lineAdd(&mqttLines, "subscribe %s %d\n", topic, qos);
   return MOSQ_ERR_SUCCESS;
 }
