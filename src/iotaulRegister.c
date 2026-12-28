@@ -103,6 +103,12 @@ static int iotaulInit(const char* configFile, const BridgeBroker* brokerP)
   CorNode*  southP  = NULL;
   char*     text    = (configFile != NULL) ? configLoad(configFile) : NULL;
 
+  if ((configFile != NULL) && (text == NULL))
+  {
+    COR_E("iotaul: cannot read the bridge configuration '%s'", configFile);
+    return BRIDGE_ERR;
+  }
+
   corAllocBufferInit(&ka, buf, sizeof(buf), 16 * 1024, NULL, "iotaul config");
   corJsonCreate(&cj, &ka);
 
