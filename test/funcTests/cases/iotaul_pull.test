@@ -31,9 +31,11 @@ brokerStart
 B="http://localhost:$IOTAUL_PORT/ngsi-ld/v1"
 S="http://localhost:17894"
 
-reg() {  # reg <entityId> <serviceName> <endpoint>
+reg() {  # reg <entityId> <serviceName> <endpoint> [executionTimeout] [mode]
+  local t=""
+  [ -n "$4" ] && t=",\"executionTimeout\":\"$4\""
   curl -s -o /dev/null -w "%{http_code}\n" "$B/serviceRegistrations" -H 'Content-Type: application/json' \
-       -d "{\"type\":\"ServiceRegistration\",\"endpoint\":\"$3\",\"entities\":[{\"id\":\"$1\",\"type\":\"Lamp\"}],\"serviceInformation\":{\"serviceName\":\"$2\",\"mode\":\"asynchronous\"}}"
+       -d "{\"type\":\"ServiceRegistration\",\"endpoint\":\"$3\",\"entities\":[{\"id\":\"$1\",\"type\":\"Lamp\"}],\"serviceInformation\":{\"serviceName\":\"$2\",\"mode\":\"${5:-asynchronous}\"}$t}"
 }
 invoke() {  # invoke <entityId> <serviceName> <value> <file> - the status; the execution's id in <file>
   curl -s -i "$B/entities/$1/services/$2" -H 'Content-Type: application/json' -d "{\"value\": \"$3\"}" > "$IOTAUL_TEST_DIR/invoke.out"
@@ -128,6 +130,34 @@ echo
 echo
 
 
+echo "09. A synchronous dim that lamp2 never answers, over at PT2S - the answer to the next dim is the next one's"
+echo "==========================================================================================================="
+reg urn:ngsi-ld:Lamp:lamp2 dim "iota-ul+poll://lamp-key/lamp2/dim" PT2S synchronous
+dim() {  # dim <value> - invoked, in the background: the answer comes with the outcome
+  curl -s -w "\n%{http_code}\n" "$B/entities/urn:ngsi-ld:Lamp:lamp2/services/dim" -H 'Content-Type: application/json' -d "{\"value\": \"$1\"}" > "$IOTAUL_TEST_DIR/dim.out" &
+}
+ask() {  # ask - lamp2 asks for its commands, until there is one
+  local i c
+  for i in $(seq 1 100); do
+    c=$(curl -s "$S/iot/d?k=lamp-key&i=lamp2&getCmd=1")
+    [ "$c" != "" ] && break
+    sleep 0.01
+  done
+  echo "$c"
+}
+dim 20
+ask
+wait $!
+tail -1 "$IOTAUL_TEST_DIR/dim.out"
+dim 50
+ask
+south "$S/iot/d?k=lamp-key&i=lamp2" -H 'Content-Type: text/plain' -d 'lamp2@dim|50 done'
+wait $!
+cat "$IOTAUL_TEST_DIR/dim.out"
+echo
+echo
+
+
 --TEARDOWN--
 brokerStop
 true
@@ -198,5 +228,17 @@ executing progress {"delivered": true} output null
 404
 {"name":"NOT_FOUND","message":"no such resource"}
 404
+
+
+09. A synchronous dim that lamp2 never answers, over at PT2S - the answer to the next dim is the next one's
+===========================================================================================================
+201
+lamp2@dim|20
+504
+lamp2@dim|50
+
+200
+"50 done"
+200
 
 
