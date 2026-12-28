@@ -29,7 +29,8 @@
 #include <stdio.h>                                    // snprintf
 #include <stdlib.h>                                   // malloc, free, atoi
 #include <string.h>                                   // strlen, strncmp, strchr, strdup, memcpy
-#include <strings.h>                                  // strcasecmp, strncasecmp
+#include <strings.h>                                  // strcasecmp
+#include <time.h>                                     // clock_gettime
 
 #include <mosquitto.h>                                // mosquitto_*
 
@@ -104,9 +105,12 @@ static pthread_mutex_t      jobMutex     = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t       jobCond      = PTHREAD_COND_INITIALIZER;
 static HttpJob*             jobHead      = NULL;
 static HttpJob*             jobTail      = NULL;
-static bool                 workerStop   = false;
+static bool                 workerStop   = false;     // both threads': close() has begun
 static bool                 workerUp     = false;
 static pthread_t            worker;
+static bool                 connectorUp  = false;
+static pthread_t            connector;
+static pthread_cond_t       connectorCond = PTHREAD_COND_INITIALIZER;
 static bool                 southUp      = false;
 
 
@@ -1157,6 +1161,44 @@ static void onDisconnect(struct mosquitto* m, void* userdata, int rc)
 
 // -----------------------------------------------------------------------------
 //
+// mqttConnector - the first connection to a server that was not there when the bridge started, tried every second
+//
+// libmosquitto's thread reconnects by itself, but only once a connection has been under way: when mosquitto_connect_async
+// is refused at once (nobody listens on the port of this host) that thread waits for the next call, for ever.
+//
+static void* mqttConnector(void* arg)
+{
+  int rc = MOSQ_ERR_ERRNO;
+
+  (void) arg;
+
+  pthread_mutex_lock(&jobMutex);
+
+  while ((workerStop == false) && (rc != MOSQ_ERR_SUCCESS))
+  {
+    struct timespec until;
+
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 1;
+    while ((workerStop == false) && (pthread_cond_timedwait(&connectorCond, &jobMutex, &until) == 0))
+      ;
+
+    if (workerStop == false)
+    {
+      pthread_mutex_unlock(&jobMutex);
+      rc = mosquitto_reconnect_async(mosq);
+      pthread_mutex_lock(&jobMutex);
+    }
+  }
+
+  pthread_mutex_unlock(&jobMutex);
+  return NULL;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // mqttOpen - mqtt://host[:port]
 //
 static int mqttOpen(const char* uri)
@@ -1201,7 +1243,7 @@ static int mqttOpen(const char* uri)
 
   int rc = mosquitto_connect_async(mosq, host, port, 30);
 
-  if ((rc != MOSQ_ERR_SUCCESS) && (rc != MOSQ_ERR_ERRNO))   // ERRNO: not up yet - the loop retries
+  if ((rc != MOSQ_ERR_SUCCESS) && (rc != MOSQ_ERR_ERRNO))   // ERRNO: not up yet - mqttConnector goes on trying
   {
     COR_E("iotaul: cannot connect to %s: %s", serverDesc, mosquitto_strerror(rc));
     return BRIDGE_ERR;
@@ -1211,6 +1253,18 @@ static int mqttOpen(const char* uri)
   {
     COR_E("iotaul: cannot start libmosquitto's thread");
     return BRIDGE_ERR;
+  }
+
+  if (rc == MOSQ_ERR_ERRNO)
+  {
+    COR_W("iotaul: the MQTT server %s is not there yet - trying every second", serverDesc);
+
+    if (pthread_create(&connector, NULL, mqttConnector, NULL) != 0)
+    {
+      COR_E("iotaul: cannot start the thread that connects to the MQTT server");
+      return BRIDGE_ERR;
+    }
+    connectorUp = true;
   }
 
   return BRIDGE_OK;
@@ -1224,6 +1278,8 @@ static int mqttOpen(const char* uri)
 //
 static int executorOpen(CorNode* serverP, CorNode* southP)
 {
+  workerStop = false;
+
   CorNode* uriP  = (serverP != NULL) ? corTreeLookup(serverP, "uri")  : NULL;
   CorNode* portP = (southP  != NULL) ? corTreeLookup(southP,  "port") : NULL;
 
@@ -1252,7 +1308,6 @@ static int executorOpen(CorNode* serverP, CorNode* southP)
     southUp = true;
   }
 
-  workerStop = false;
   if (pthread_create(&worker, NULL, httpWorker, NULL) != 0)
   {
     COR_E("iotaul: cannot start the HTTP worker");
@@ -1271,15 +1326,19 @@ static int executorOpen(CorNode* serverP, CorNode* southP)
 //
 void iotaulExecutorClose(void)
 {
+  pthread_mutex_lock(&jobMutex);
+  workerStop = true;
+  pthread_cond_signal(&jobCond);
+  pthread_cond_signal(&connectorCond);
+  pthread_mutex_unlock(&jobMutex);
+
+  if (connectorUp == true)
+    pthread_join(connector, NULL);
+  connectorUp = false;
+
   if (workerUp == true)
-  {
-    pthread_mutex_lock(&jobMutex);
-    workerStop = true;
-    pthread_cond_signal(&jobCond);
-    pthread_mutex_unlock(&jobMutex);
     pthread_join(worker, NULL);
-    workerUp = false;
-  }
+  workerUp = false;
 
   while (jobHead != NULL)                             // the worker is gone: what it had not come to
   {
