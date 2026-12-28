@@ -21,12 +21,15 @@ service sends the device what iotagent-ul sends it, and the device's answer comp
 - The device id is in the payload: an HTTP endpoint names it (`device=`), as iotagent-ul has it from the
   device's provisioning.
 - The execution ends `completed`, its `executionOutput` the device's `<result>` - the second field only,
-  JSON when it is JSON, else a string (`ulParser.result`). An answer in a measure (the first group has
-  `@`) is read as iotagent-ul reads it: one field without `=` the result as text, `<key>=<value>` fields an
+  JSON when it is JSON, else a string (`ulParser.result`). An answer in a measure (the first field of the
+  first group has `@`) is read as iotagent-ul reads it: one field without `=` the result as text, `<key>=<value>` fields an
   object of texts. `failed` when the device answers anything but 200 (HTTP) - the error names the result -
   or not at all within the registration's `executionTimeout`.
 - A pull command the device has asked for is still `executing`, with `executionProgress`
   `{"delivered": true}`. All the device's commands are handed over in one answer, in the order stored.
+- An answer completes the oldest execution of that command the device has been given and has not answered; one
+  that has ended at its `executionTimeout` is passed over. An answer to a command that is stored and not asked
+  for yet completes nothing.
 - A pull command the device has not asked for yet can be cancelled; a command handed to a device cannot (409).
 
 ## Measures
@@ -53,8 +56,9 @@ A device's measure is handed to the broker as a record on a **DataChannel** - th
 - **Errors**, as iotagent-ul's: 404 `DEVICE_GROUP_NOT_FOUND` when the apikey has no DataChannel,
   `DEVICE_NOT_FOUND` when it has devices' DataChannels but not this device's; 400 `PARSE_ERROR` when a
   group is not a measure (an odd number of fields, an empty one) - the payload is refused whole; 400
-  `UNSUPPORTED_TYPE` for a POST that is not `text/plain`; 400 `MANDATORY_PARAMS_NOT_FOUND`. Over MQTT a
-  refused measure is logged and dropped.
+  `UNSUPPORTED_TYPE` for a POST that is not `text/plain`; 400 `MANDATORY_PARAMS_NOT_FOUND`; 500
+  `INTERNAL_ERROR` when the broker wrote nothing of it - the device can send it again. Over MQTT a refused
+  measure is logged and dropped.
 - **Only DataChannels**: a broker of bridge ABI 15 says which channel type an endpoint is, and a Channel
   or an AssetChannel is refused (dormant, "carries DataChannels only"). An older broker cannot say: every
   channel is taken as a DataChannel.
@@ -78,6 +82,9 @@ iotagent-ul's 7896. Without the server no MQTT, without the port no HTTP:
 { "iotaul": { "server": { "uri": "mqtt://mosquitto:1883" }, "southbound": { "port": 7896 } } }
 ```
 
+An MQTT server that is not there when the broker starts is no error: the bridge goes on trying, and connects
+when it comes - as it does when the connection is lost.
+
 The southbound port is served by the broker for the plugin (bridge ABI 16, `httpListen` - a broker
 without it does not start when a port is configured), plain HTTP on every address, with no
 NGSI-LD and no authentication: a device names itself with `k` and `i`, as it does to iotagent-ul. Its
@@ -89,8 +96,26 @@ The drop-in provisioning API (`/iot/groups`, `/iot/devices` - a DataChannel come
 configuration file), the configuration topic (`.../configuration/commands`), AMQP, lazy attributes, JEXL
 expressions, a command's `payloadType`, explicitAttrs, MQTT TLS and credentials.
 
-## Build and test
+## Building
 
-    make && make test          # libmosquitto-dev; the tests run mosquitto and python3-paho-mqtt
+    make                 # libmosquitto-dev, and the cor libs as siblings (corLibs: ./bootstrap.sh)
+    make install
 
-`test/funcTests/device.py` plays the devices, over a private mosquitto on port 11885.
+## Testing
+
+    make unit            # the unit tests: no broker, no device - test/unitTests/, one file per source file
+    make unit-san        # ... under the address and undefined-behaviour sanitizers
+    make unit-valgrind   # ... under valgrind
+    make test            # the functional tests: a broker with this plugin (mosquitto, python3-paho-mqtt)
+    make coverage        # both, and the lines of each source file that they ran
+
+The unit tests register and drive the plugin as the broker does, with corBridge's `bridgeTestBroker` on the
+broker's side. The devices are played by `test/unitTests/iotaTest.c`: libmosquitto's functions are mocks, and
+corRest's HTTP client is a double - no corRest is linked. What does not happen by itself - no memory, no
+thread, an unreadable file - is a mock too (`test/unitTests/mocks.h`). Together the two reach every line.
+
+The functional tests start `coraine` (from `PATH`) with ramDB - no database server - load the plugin by path,
+and run `test/funcTests/cases/*.test` with corTest (`PATH`, or `CORTEST=`). `test/funcTests/device.py` plays
+the devices, over a private mosquitto on port 11885; curl plays the ones that ask on the southbound port.
+`IOTAUL_BROKER`, `IOTAUL_PORT`, `IOTAUL_PLUGIN` and `IOTAUL_TEST_DIR` override; the broker's log is
+`/tmp/iotaul-bridge-test/broker.log`.
