@@ -1,0 +1,141 @@
+#
+# FILE            iotaul_mqtt_server.test
+#
+# Copyright 2026 Seamware
+# SPDX-License-Identifier: Apache-2.0
+#
+# The MQTT server is not there when the broker starts, comes, goes and comes back: the bridge connects by itself, and
+# subscribes again - a measure, and a command and its answer, each time. Before it is there a command is refused.
+# device.py is the device of the commands, a publisher of its own (paho) sends the measures.
+#
+--NAME--
+iotaul - the MQTT server comes late, goes and comes back
+
+--TAGS--
+iotaul service measures
+
+--INIT--
+rm -rf "${IOTAUL_TEST_DIR:?}"
+mkdir -p "$IOTAUL_TEST_DIR"
+printf 'listener 11885\nallow_anonymous true\n' > "$IOTAUL_TEST_DIR/mosquitto.conf"
+cat > "$IOTAUL_TEST_DIR/bridges.json" <<EOF
+{
+  "iotaul": {
+    "server": { "uri": "mqtt://localhost:11885" },
+    "ngsild": {
+      "dataChannels": {
+        "th-key": { "entities": [ { "type": "Thermometer", "id": "urn:ngsi-ld:Thermometer:{@deviceId}",
+                                    "attributes": { "temperature": { "column": "t", "as": "number" } } } ] }
+      }
+    }
+  }
+}
+EOF
+brokerStart
+
+--RUN--
+B="http://localhost:$IOTAUL_PORT/ngsi-ld/v1"
+D="$IOTAUL_TEST_DIR"
+
+up() {  # up - mosquitto, and the device on it
+  nohup mosquitto -c "$D/mosquitto.conf" > "$D/mosquitto.log" 2>&1 &
+  echo $! > "$D/mosquitto.pid"
+  for i in $(seq 1 50); do (echo > /dev/tcp/localhost/11885) 2>/dev/null && break; sleep 0.1; done
+  : > "$D/device.log"
+  nohup python3 "$REPO_ROOT/test/funcTests/device.py" 11885 17898 "$D/device.log" > "$D/device.out" 2>&1 &
+  echo $! > "$D/device.pid"
+  for i in $(seq 1 100); do grep -q READY "$D/device.log" && break; sleep 0.1; done
+}
+down() {  # down - both gone
+  for f in device mosquitto; do
+    pid=$(cat "$D/$f.pid")
+    kill "$pid"
+    for i in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  done
+}
+measure() {  # measure <deviceId> <payload> - sent until it is an entity: the bridge connects in its own time, 40 s at most
+  local i
+  for i in $(seq 1 80); do
+    python3 -c "
+import sys, paho.mqtt.publish as p
+p.single(sys.argv[1], sys.argv[2], qos=1, hostname='localhost', port=11885)" "/th-key/$1/attrs" "$2"
+    sleep 0.5
+    curl -s "$B/entities/urn:ngsi-ld:Thermometer:$1?pick=temperature" | grep '"value"' && return 0
+  done
+  echo "no measure from $1"
+}
+invoke() {  # invoke <value> - the status; and, when it is accepted, how the execution ends
+  curl -s -i "$B/entities/urn:ngsi-ld:Lamp:lamp1/services/switch" -H 'Content-Type: application/json' -d "{\"value\": \"$1\"}" > "$D/invoke.out"
+  head -1 "$D/invoke.out" | tr -d '\r'
+  local id; id=$(grep -i '^Service-Execution:' "$D/invoke.out" | awk '{print $2}' | tr -d '\r')
+  [ -n "$id" ] || return 0
+  for i in $(seq 1 100); do curl -s "$B/services/$id" | grep -q '"executionStatus": *"executing"' || break; sleep 0.1; done
+  curl -s "$B/services/$id" | python3 -c "
+import json, sys
+e = json.load(sys.stdin)
+print(e['executionStatus'], json.dumps(e.get('executionOutput')))"
+}
+
+echo "01. No MQTT server - the broker is up all the same; a command is refused"
+echo "========================================================================"
+curl -s -o /dev/null -w "%{http_code}\n" "$B/entities" -H 'Content-Type: application/json' -d '{"id":"urn:ngsi-ld:Lamp:lamp1","type":"Lamp"}'
+curl -s -o /dev/null -w "%{http_code}\n" "$B/serviceRegistrations" -H 'Content-Type: application/json' \
+     -d '{"type":"ServiceRegistration","endpoint":"iota-ul+mqtt://lamp-key/lamp1/switch","entities":[{"id":"urn:ngsi-ld:Lamp:lamp1","type":"Lamp"}],"serviceInformation":{"serviceName":"switch","mode":"asynchronous"}}'
+invoke early
+echo
+echo
+
+
+echo "02. The server comes - a measure, a command"
+echo "==========================================="
+up
+measure th1 't|1'
+invoke on
+echo
+echo
+
+
+echo "03. The server goes and comes back - a measure, a command"
+echo "========================================================="
+down
+up
+measure th2 't|2'
+invoke off
+echo
+echo
+
+
+--TEARDOWN--
+brokerStop
+for f in device mosquitto; do
+  [ -f "$IOTAUL_TEST_DIR/$f.pid" ] || continue
+  pid=$(cat "$IOTAUL_TEST_DIR/$f.pid")
+  kill "$pid" 2>/dev/null
+  for i in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+done
+true
+
+
+--EXPECT--
+01. No MQTT server - the broker is up all the same; a command is refused
+========================================================================
+201
+201
+HTTP/1.1 502 Bad Gateway
+failed null
+
+
+02. The server comes - a measure, a command
+===========================================
+    "value": 1,
+HTTP/1.1 202 Accepted
+completed "on done"
+
+
+03. The server goes and comes back - a measure, a command
+=========================================================
+    "value": 2,
+HTTP/1.1 202 Accepted
+completed "off done"
+
+

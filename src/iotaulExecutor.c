@@ -29,7 +29,8 @@
 #include <stdio.h>                                    // snprintf
 #include <stdlib.h>                                   // malloc, free, atoi
 #include <string.h>                                   // strlen, strncmp, strchr, strdup, memcpy
-#include <strings.h>                                  // strcasecmp, strncasecmp
+#include <strings.h>                                  // strcasecmp
+#include <time.h>                                     // clock_gettime
 
 #include <mosquitto.h>                                // mosquitto_*
 
@@ -87,7 +88,6 @@ typedef struct HttpJob
 {
   char*            url;                               // http[s]://..., without the cmd parameter
   char*            body;
-  char*            cmd;
   char             executionId[128];
   struct HttpJob*  next;
 } HttpJob;
@@ -96,7 +96,6 @@ typedef struct HttpJob
 
 static const BridgeBroker*  brokerP     = NULL;
 static struct mosquitto*    mosq        = NULL;
-static bool                 connected   = false;
 static char                 serverDesc[300];
 
 static pthread_mutex_t      pendingMutex = PTHREAD_MUTEX_INITIALIZER;
@@ -106,31 +105,36 @@ static pthread_mutex_t      jobMutex     = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t       jobCond      = PTHREAD_COND_INITIALIZER;
 static HttpJob*             jobHead      = NULL;
 static HttpJob*             jobTail      = NULL;
-static bool                 workerStop   = false;
+static bool                 workerStop   = false;     // both threads': close() has begun
 static bool                 workerUp     = false;
 static pthread_t            worker;
+static bool                 connectorUp  = false;
+static pthread_t            connector;
+static pthread_cond_t       connectorCond = PTHREAD_COND_INITIALIZER;
 static bool                 southUp      = false;
 
 
 
 // -----------------------------------------------------------------------------
 //
-// report - serviceUpdateIn, if the broker has it
+// report - serviceUpdateIn; BRIDGE_NOT_FOUND: the execution has ended (its executionTimeout, for one)
 //
-static void reportProgress(const char* executionId, const char* status, const char* progressJson, const char* outputJson, const char* errorJson)
+static int reportProgress(const char* executionId, const char* status, const char* progressJson, const char* outputJson, const char* errorJson)
 {
   if ((brokerP == NULL) || (brokerP->abiVersion < 11) || (brokerP->serviceUpdateIn == NULL))
-    return;
+    return BRIDGE_UNSUPPORTED;
 
   int r = brokerP->serviceUpdateIn("iotaul", executionId, status, progressJson, outputJson, errorJson);
 
   if ((r != BRIDGE_OK) && (r != BRIDGE_NOT_FOUND))
     COR_W("iotaul: the broker did not take the report on '%s' (%d)", executionId, r);
+
+  return r;
 }
 
-static void report(const char* executionId, const char* status, const char* outputJson, const char* errorJson)
+static int report(const char* executionId, const char* status, const char* outputJson, const char* errorJson)
 {
-  reportProgress(executionId, status, NULL, outputJson, errorJson);
+  return reportProgress(executionId, status, NULL, outputJson, errorJson);
 }
 
 
@@ -153,7 +157,7 @@ static void pendingFree(Pending* p)
 //
 static void failed(const char* executionId, int status, const char* title, const char* detail)
 {
-  char      buf[2048];
+  char      buf[4096];                                // a detail is 511 bytes at most, 6 for each when escaped
   CorAlloc  ka;
   char      kaBuf[4096];
 
@@ -166,13 +170,8 @@ static void failed(const char* executionId, int status, const char* title, const
   corTreeChildAdd(pdP, corTreeInteger(&ka, "status", status));
   corTreeChildAdd(pdP, corTreeString(&ka, "detail", detail));
 
-  if (corJsonFastRenderSize(pdP) < (int) sizeof(buf))
-  {
-    corJsonFastRender(pdP, buf);
-    report(executionId, "failed", NULL, buf);
-  }
-  else
-    report(executionId, "failed", NULL, NULL);
+  corJsonFastRender(pdP, buf);
+  report(executionId, "failed", NULL, buf);
 
   corAllocBufferReset(&ka, false);
 }
@@ -181,10 +180,13 @@ static void failed(const char* executionId, int status, const char* title, const
 
 // -----------------------------------------------------------------------------
 //
-// render - a tree as JSON text, malloc'd
+// render - a tree as JSON text, malloc'd; NULL: out of memory (also when the tree is NULL for that reason)
 //
 static char* render(CorNode* nodeP)
 {
+  if (nodeP == NULL)
+    return NULL;
+
   int   size = corJsonFastRenderSize(nodeP) + 1;
   char* text = malloc(size);
 
@@ -220,18 +222,22 @@ static char* valueText(CorNode* nodeP)
 //
 // commandPayload - <deviceId>@<cmd>|<input.value>, as iotagent-ul makes it (ulParser.createCommandPayload);
 // an object value - or the input without id and type, when it has no "value" - as <deviceId>@<cmd>|<key>=
-// <value>|... (each value as valueText makes it). malloc'd; NULL: the input is not a JSON object
+// <value>|... (each value as valueText makes it). malloc'd in *payloadP. BRIDGE_BAD_INPUT: the input is not a JSON
+// object; BRIDGE_ERR: out of memory
 //
-static char* commandPayload(const char* deviceId, const char* cmd, const char* inputJson)
+static int commandPayload(const char* deviceId, const char* cmd, const char* inputJson, char** payloadP)
 {
   CorAlloc  ka;
   CorJson   cj;
   char      kaBuf[16 * 1024];
   char*     copy = strdup((inputJson != NULL) ? inputJson : "{}");
   char*     out  = NULL;
+  int       rc   = BRIDGE_BAD_INPUT;
+
+  *payloadP = NULL;
 
   if (copy == NULL)
-    return NULL;
+    return BRIDGE_ERR;
 
   corAllocBufferInit(&ka, kaBuf, sizeof(kaBuf), 16 * 1024, NULL, "iotaul input");
   corJsonCreate(&cj, &ka);
@@ -290,18 +296,24 @@ static char* commandPayload(const char* deviceId, const char* cmd, const char* i
 
       free(text);
     }
+
+    rc = (out != NULL) ? BRIDGE_OK : BRIDGE_ERR;
   }
+  else if ((inP == NULL) && (cj.status == CorJsonAllocError))
+    rc = BRIDGE_ERR;
 
   corAllocBufferReset(&ka, false);
   free(copy);
-  return out;
+  *payloadP = out;
+  return rc;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// segment - the next '/'-separated part of s into buf; NULL at the end
+// segment - the next '/'-separated part of s into buf; NULL: it is empty, or does not fit - cut, it would name another
+// device
 //
 static const char* segment(const char* s, char* buf, int size)
 {
@@ -309,9 +321,9 @@ static const char* segment(const char* s, char* buf, int size)
 
   while ((*s != 0) && (*s != '/') && (*s != '?'))
   {
-    if (n < size - 1)
-      buf[n++] = *s;
-    s++;
+    if (n == size - 1)
+      return NULL;
+    buf[n++] = *s++;
   }
   buf[n] = 0;
 
@@ -322,7 +334,7 @@ static const char* segment(const char* s, char* buf, int size)
 
 // -----------------------------------------------------------------------------
 //
-// queryParam - the value of 'name' in a query string (after '?'), into buf; false: not there
+// queryParam - the value of 'name' in a query string (after '?'), into buf; false: not there, or it does not fit
 //
 static bool queryParam(const char* query, const char* name, char* buf, int size)
 {
@@ -337,7 +349,8 @@ static bool queryParam(const char* query, const char* name, char* buf, int size)
       int         len = (end != NULL) ? (int) (end - v) : (int) strlen(v);
 
       if (len >= size)
-        len = size - 1;
+        return false;
+
       memcpy(buf, v, len);
       buf[len] = 0;
       return true;
@@ -419,10 +432,11 @@ static int mqttExecute(const char* url, const char* executionId, const char* inp
     return BRIDGE_ERR;
   }
 
-  char* payload = commandPayload(p.deviceId, p.cmd, inputJson);
+  char* payload;
+  int   r = commandPayload(p.deviceId, p.cmd, inputJson, &payload);
 
-  if (payload == NULL)
-    return BRIDGE_BAD_INPUT;
+  if (r != BRIDGE_OK)
+    return r;
 
   char topic[600];
 
@@ -499,14 +513,15 @@ static int pollExecute(const char* url, const char* executionId, const char* inp
     return BRIDGE_ERR;
 
   *pendingP = p;
-  pendingP->pull    = true;
-  pendingP->payload = commandPayload(p.deviceId, p.cmd, inputJson);
+  pendingP->pull = true;
   snprintf(pendingP->executionId, sizeof(pendingP->executionId), "%s", executionId);
 
-  if (pendingP->payload == NULL)
+  int r = commandPayload(p.deviceId, p.cmd, inputJson, &pendingP->payload);
+
+  if (r != BRIDGE_OK)
   {
     free(pendingP);
-    return BRIDGE_BAD_INPUT;
+    return r;
   }
 
   pendingAppend(pendingP);
@@ -564,20 +579,19 @@ static int httpExecute(const char* url, const char* executionId, const char* inp
     p = (end != NULL) ? end + 1 : NULL;
   }
 
-  char*    payload = commandPayload(deviceId, cmd, inputJson);
-  HttpJob* jobP    = calloc(1, sizeof(HttpJob));
+  char*    payload;
+  int      r    = commandPayload(deviceId, cmd, inputJson, &payload);
+  HttpJob* jobP = (r == BRIDGE_OK) ? calloc(1, sizeof(HttpJob)) : NULL;
 
-  if ((payload == NULL) || (jobP == NULL))
+  if (jobP == NULL)
   {
     free(devUrl);
     free(payload);
-    free(jobP);
-    return (payload == NULL) ? BRIDGE_BAD_INPUT : BRIDGE_ERR;
+    return (r != BRIDGE_OK) ? r : BRIDGE_ERR;
   }
 
   jobP->url  = devUrl;
   jobP->body = payload;
-  jobP->cmd  = strdup(cmd);
   snprintf(jobP->executionId, sizeof(jobP->executionId), "%s", executionId);
 
   pthread_mutex_lock(&jobMutex);
@@ -634,7 +648,10 @@ static char* jsonOrString(const char* field)
 
   CorNode* nodeP = (field[0] != 0) ? corJsonParse(&cj, copy) : NULL;
 
-  out = (nodeP != NULL) ? render(nodeP) : jsonString(field);
+  if (nodeP != NULL)
+    out = render(nodeP);
+  else if (cj.status != CorJsonAllocError)
+    out = jsonString(field);
 
   corAllocBufferReset(&ka, false);
   free(copy);
@@ -645,58 +662,65 @@ static char* jsonOrString(const char* field)
 
 // -----------------------------------------------------------------------------
 //
-// ulResult - <deviceId>@<cmd>|<result>, as iotagent-ul reads a command's answer (ulParser.result): the device
-// and the command into deviceId / cmd (when not NULL), the result into *outputP, malloc'd - its JSON when it is
-// JSON, else a string (raw: the text as it is). Not that form: false, and *outputP is the whole text
+// ulResult - <deviceId>@<cmd>|<result>, as iotagent-ul reads a command's answer (ulParser.result): the command into
+// cmd (when not NULL), the result - the second field only - into *outputP, malloc'd: its JSON when it is JSON, else a
+// string (raw: the text as it is); NULL when there is none. Another text is the output whole.
 //
-static bool ulResult(const char* text, int len, char* deviceId, int devSize, char* cmd, int cmdSize, char** outputP, bool raw)
+// BRIDGE_OK; BRIDGE_BAD_INPUT: not that form (or a command longer than any there is); BRIDGE_ERR: out of memory
+//
+static int ulResult(const char* text, int len, char* cmd, int cmdSize, char** outputP, bool raw)
 {
-  char* copy = malloc(len + 1);
-
   *outputP = NULL;
 
-  if (copy == NULL)
-    return false;
+  char* copy = malloc(len + 1);
 
-  memcpy(copy, text, len);
+  if (copy == NULL)
+    return BRIDGE_ERR;
+
+  if (len > 0)                                        // an empty message has no payload to copy: NULL
+    memcpy(copy, text, len);
   copy[len] = 0;
 
-  char* bar = strchr(copy, '|');
-  char* at  = strchr(copy, '@');
+  int   first  = strcspn(copy, "|");                  // the first field: <deviceId>@<cmd>
+  char* at     = memchr(copy, '@', first);
+  int   rc     = (at != NULL) ? BRIDGE_OK : BRIDGE_BAD_INPUT;
+  char* result = NULL;
 
-  if ((at == NULL) || ((bar != NULL) && (at > bar)))
+  if (at == NULL)
+    result = copy;
+  else
   {
-    *outputP = (raw == true) ? strdup(copy) : jsonString(copy);
-    free(copy);
-    return false;
+    if (copy[first] == '|')
+    {
+      result = &copy[first + 1];
+      result[strcspn(result, "|")] = 0;
+      copy[first] = 0;
+    }
+
+    if (cmd != NULL)
+    {
+      int cmdLen = strcspn(&at[1], "@");
+
+      if (cmdLen < cmdSize)
+      {
+        memcpy(cmd, &at[1], cmdLen);
+        cmd[cmdLen] = 0;
+      }
+      else
+        rc = BRIDGE_BAD_INPUT;
+    }
   }
 
-  *at = 0;
-
-  char* cmdStart = at + 1;
-  char* cmdEnd   = cmdStart + strcspn(cmdStart, "@|");
-  char  saved    = *cmdEnd;
-
-  *cmdEnd = 0;
-  if (deviceId != NULL)
-    snprintf(deviceId, devSize, "%s", copy);
-  if (cmd != NULL)
-    snprintf(cmd, cmdSize, "%s", cmdStart);
-  *cmdEnd = saved;
-
-  if (bar != NULL)
+  if (result != NULL)
   {
-    char* result = bar + 1;
-    char* end    = strchr(result, '|');               // the second field only, as iotagent-ul takes it
+    *outputP = (raw == true) ? strdup(result) : (at != NULL) ? jsonOrString(result) : jsonString(result);
 
-    if (end != NULL)
-      *end = 0;
-
-    *outputP = (raw == true) ? strdup(result) : jsonOrString(result);
+    if (*outputP == NULL)
+      rc = BRIDGE_ERR;
   }
 
   free(copy);
-  return true;
+  return rc;
 }
 
 
@@ -709,12 +733,30 @@ static bool ulResult(const char* text, int len, char* deviceId, int devSize, cha
 static void httpAnswer(HttpJob* jobP, CorRestClientResponse* respP)
 {
   char* output = NULL;
+  int   r      = BRIDGE_OK;
 
   if ((respP->body != NULL) && (respP->bodyLen > 0))
-    ulResult(respP->body, respP->bodyLen, NULL, 0, NULL, 0, &output, false);
+    r = ulResult(respP->body, respP->bodyLen, NULL, 0, &output, false);
 
-  report(jobP->executionId, "completed", output, NULL);
+  if (r != BRIDGE_ERR)
+    report(jobP->executionId, "completed", output, NULL);
+  else
+    failed(jobP->executionId, 500, "Out Of Memory", "the device's answer could not be read");
+
   free(output);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// jobFree -
+//
+static void jobFree(HttpJob* jobP)
+{
+  free(jobP->url);
+  free(jobP->body);
+  free(jobP);
 }
 
 
@@ -773,7 +815,7 @@ static void* httpWorker(void* arg)
         char* result = NULL;
 
         if ((resp.body != NULL) && (resp.bodyLen > 0))
-          ulResult(resp.body, resp.bodyLen, NULL, 0, NULL, 0, &result, true);
+          ulResult(resp.body, resp.bodyLen, NULL, 0, &result, true);
 
         snprintf(detail, sizeof(detail), "the device answered %d%s%s", resp.statusCode, (result != NULL) ? ": " : "", (result != NULL) ? result : "");
         free(result);
@@ -785,10 +827,7 @@ static void* httpWorker(void* arg)
     corRestClientResponseCleanup(&resp);
     corRestClientRequestCleanup(&req);
 
-    free(jobP->url);
-    free(jobP->body);
-    free(jobP->cmd);
-    free(jobP);
+    jobFree(jobP);
   }
 }
 
@@ -796,9 +835,10 @@ static void* httpWorker(void* arg)
 
 // -----------------------------------------------------------------------------
 //
-// complete - the oldest execution of the command on the device, completed with the output (JSON text)
+// pendingTake - the oldest command of that name the device has and has not answered, out of the list; NULL: none. A pull
+// command it has not asked for yet is not one: the device does not have it
 //
-static void complete(const char* apikey, const char* deviceId, const char* cmd, const char* outputJson)
+static Pending* pendingTake(const char* apikey, const char* deviceId, const char* cmd)
 {
   Pending* foundP = NULL;
 
@@ -806,6 +846,9 @@ static void complete(const char* apikey, const char* deviceId, const char* cmd, 
   for (Pending** pp = &pendingHead; *pp != NULL; pp = &(*pp)->next)
   {
     Pending* p = *pp;
+
+    if ((p->pull == true) && (p->delivered == false))
+      continue;
 
     if ((strcmp(p->apikey, apikey) == 0) && (strcmp(p->deviceId, deviceId) == 0) && (strcmp(p->cmd, cmd) == 0))
     {
@@ -816,14 +859,33 @@ static void complete(const char* apikey, const char* deviceId, const char* cmd, 
   }
   pthread_mutex_unlock(&pendingMutex);
 
-  if (foundP == NULL)
+  return foundP;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// complete - the oldest execution of the command on the device, completed with the output (JSON text)
+//
+// An execution the device never answered has ended at its executionTimeout, and is still in the list: the broker does not
+// know it any more. The answer is then for the next one - else every later answer would go to the execution before its own
+//
+static void complete(const char* apikey, const char* deviceId, const char* cmd, const char* outputJson)
+{
+  Pending* pendingP;
+
+  while ((pendingP = pendingTake(apikey, deviceId, cmd)) != NULL)
   {
-    COR_W("iotaul: the answer to '%s' from %s/%s - no execution waits for it", cmd, apikey, deviceId);
-    return;
+    int r = report(pendingP->executionId, "completed", outputJson, NULL);
+
+    pendingFree(pendingP);
+
+    if (r != BRIDGE_NOT_FOUND)
+      return;
   }
 
-  report(foundP->executionId, "completed", outputJson, NULL);
-  pendingFree(foundP);
+  COR_W("iotaul: the answer to '%s' from %s/%s - no execution waits for it", cmd, apikey, deviceId);
 }
 
 
@@ -838,14 +900,15 @@ static void cmdexe(const char* apikey, const char* deviceId, const char* payload
   char  cmd[128];
   char* output = NULL;
 
-  if (ulResult(payload, len, NULL, 0, cmd, sizeof(cmd), &output, false) == false)
-  {
-    COR_W("iotaul: cmdexe from %s/%s is not <deviceId>@<command>|<result> - dropped", apikey, deviceId);
-    free(output);
-    return;
-  }
+  int   r      = ulResult(payload, len, cmd, sizeof(cmd), &output, false);
 
-  complete(apikey, deviceId, cmd, output);
+  if (r == BRIDGE_OK)
+    complete(apikey, deviceId, cmd, output);
+  else if (r == BRIDGE_BAD_INPUT)
+    COR_W("iotaul: cmdexe from %s/%s is not <deviceId>@<command>|<result> - dropped", apikey, deviceId);
+  else
+    COR_E("iotaul: out of memory - the answer from %s/%s is lost", apikey, deviceId);
+
   free(output);
 }
 
@@ -856,76 +919,82 @@ static void cmdexe(const char* apikey, const char* deviceId, const char* payload
 // iotaulCommandResult - a measure group <deviceId>@<cmd>|...: as iotagent-ul reads a command in a measure
 // (ulParser.command) - one field without '=' is the result, as text; key=value fields an object of texts
 //
-void iotaulCommandResult(const char* apikey, const char* deviceId, const char* group, int len)
+int iotaulCommandResult(const char* apikey, const char* deviceId, const char* group, int len)
 {
   CorAlloc ka;
   char     kaBuf[4 * 1024];
   char*    copy = malloc(len + 1);
 
   if (copy == NULL)
-    return;
+    return BRIDGE_ERR;
 
   memcpy(copy, group, len);
   copy[len] = 0;
 
   corAllocBufferInit(&ka, kaBuf, sizeof(kaBuf), 16 * 1024, NULL, "iotaul command group");
 
-  char* bar = strchr(copy, '|');
-  char* at  = strchr(copy, '@');
-  char* cmd = (at != NULL) ? at + 1 : NULL;
-
-  if (cmd == NULL)
-  {
-    corAllocBufferReset(&ka, false);
-    free(copy);
-    return;
-  }
+  char* cmd  = copy + strcspn(copy, "@");             // <deviceId>@<cmd>[@...]
+  char* bar  = strchr(copy, '|');
+  int   rc   = BRIDGE_OK;
 
   if (bar != NULL)
-    *bar = 0;
+    *bar++ = 0;
+  if (*cmd == '@')
+    cmd++;
+  cmd[strcspn(cmd, "@")] = 0;
 
-  char* cmdEnd = strchr(cmd, '@');
+  CorNode* outP;
 
-  if (cmdEnd != NULL)
-    *cmdEnd = 0;
-
-  CorNode* outP = NULL;
-
-  if ((bar != NULL) && (strchr(bar + 1, '|') == NULL) && (strchr(bar + 1, '=') == NULL))
-    outP = corTreeString(&ka, NULL, bar + 1);
+  if ((bar != NULL) && (strpbrk(bar, "|=") == NULL))
+    outP = corTreeString(&ka, NULL, bar);
   else
   {
     outP = corTreeObject(&ka, NULL);
 
-    for (char* field = (bar != NULL) ? bar + 1 : NULL; (field != NULL) && (outP != NULL); )
+    for (char* field = bar; (field != NULL) && (outP != NULL) && (rc == BRIDGE_OK); )
     {
       char* next = strchr(field, '|');
-      char* eq;
 
       if (next != NULL)
         *next++ = 0;
 
-      if (((eq = strchr(field, '=')) == NULL) || (strchr(eq + 1, '=') != NULL))
+      char* eq = strchr(field, '=');
+
+      if ((eq == NULL) || (strchr(eq + 1, '=') != NULL))
       {
-        COR_W("iotaul: the answer to '%s' from %s/%s - '%s' is not <key>=<value>: dropped", cmd, apikey, deviceId, field);
-        outP = NULL;
+        COR_W("iotaul: the answer to '%s' from %s/%s - '%s' is not <key>=<value>: refused", cmd, apikey, deviceId, field);
+        rc = BRIDGE_BAD_INPUT;
         break;
       }
 
       *eq = 0;
-      corTreeChildAdd(outP, corTreeString(&ka, field, eq + 1));
+
+      CorNode* valueP = corTreeString(&ka, field, eq + 1);
+
+      if (valueP != NULL)
+        corTreeChildAdd(outP, valueP);
+      else
+        rc = BRIDGE_ERR;
+
       field = next;
     }
   }
 
-  char* output = (outP != NULL) ? render(outP) : NULL;
+  if (rc == BRIDGE_OK)
+  {
+    char* output = render(outP);
 
-  if (output != NULL)
-    complete(apikey, deviceId, cmd, output);
+    if (output != NULL)
+      complete(apikey, deviceId, cmd, output);
+    else
+      rc = BRIDGE_ERR;
 
-  free(output);
+    free(output);
+  }
+
   corAllocBufferReset(&ka, false);
   free(copy);
+  return rc;
 }
 
 
@@ -994,13 +1063,13 @@ char* iotaulPullDeliver(const char* apikey, const char* deviceId)
 
 // -----------------------------------------------------------------------------
 //
-// onMessage - libmosquitto's thread: [/][ul/]<apikey>/<deviceId>/cmdexe, a command's answer, and
+// messageTreat - libmosquitto's thread: [/][ul/]<apikey>/<deviceId>/cmdexe, a command's answer, and
 // [/][ul/]<apikey>/<deviceId>/attrs[/<attribute>], a measure
 //
 // ul/<a>/<b>/attrs is the "ul" level's measure, not a single measure of the device <b>/attrs: iotagent-ul
 // reads it so too.
 //
-static void onMessage(struct mosquitto* m, void* userdata, const struct mosquitto_message* msgP)
+static void messageTreat(struct mosquitto* m, void* userdata, const struct mosquitto_message* msgP)
 {
   (void) m;
   (void) userdata;
@@ -1047,9 +1116,9 @@ static void onMessage(struct mosquitto* m, void* userdata, const struct mosquitt
 
 // -----------------------------------------------------------------------------
 //
-// onConnect / onDisconnect - libmosquitto's thread; it reconnects by itself
+// connected / disconnected - libmosquitto's thread; it reconnects by itself
 //
-static void onConnect(struct mosquitto* m, void* userdata, int rc)
+static void connected(struct mosquitto* m, void* userdata, int rc)
 {
   (void) userdata;
 
@@ -1058,8 +1127,6 @@ static void onConnect(struct mosquitto* m, void* userdata, int rc)
     COR_W("iotaul: MQTT server %s refused the connection (%d)", serverDesc, rc);
     return;
   }
-
-  connected = true;
 
   //
   // The topics iotagent-ul takes a command's answer on - with and without the "ul" level
@@ -1081,15 +1148,88 @@ static void onConnect(struct mosquitto* m, void* userdata, int rc)
   COR_V("iotaul: connected to %s", serverDesc);
 }
 
-static void onDisconnect(struct mosquitto* m, void* userdata, int rc)
+static void disconnected(struct mosquitto* m, void* userdata, int rc)
 {
   (void) m;
   (void) userdata;
 
-  connected = false;
-
   if (rc != 0)
     COR_W("iotaul: lost the MQTT server %s - reconnecting", serverDesc);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// onMessage, onConnect, onDisconnect - libmosquitto's thread, not to be cancelled in here
+//
+// The close has that thread cancelled (it may be waiting for a server that does not answer). Cancelled inside a callback -
+// each log line is a cancellation point - it would keep the log's mutex, the pending commands' or the broker's, and the
+// broker would hang on it.
+//
+static void onMessage(struct mosquitto* m, void* userdata, const struct mosquitto_message* msgP)
+{
+  int state;
+
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state);
+  messageTreat(m, userdata, msgP);
+  pthread_setcancelstate(state, NULL);
+}
+
+static void onConnect(struct mosquitto* m, void* userdata, int rc)
+{
+  int state;
+
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state);
+  connected(m, userdata, rc);
+  pthread_setcancelstate(state, NULL);
+}
+
+static void onDisconnect(struct mosquitto* m, void* userdata, int rc)
+{
+  int state;
+
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state);
+  disconnected(m, userdata, rc);
+  pthread_setcancelstate(state, NULL);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// mqttConnector - the first connection to a server that was not there when the bridge started, tried every second
+//
+// libmosquitto's thread reconnects by itself, but only once a connection has been under way: when mosquitto_connect_async
+// is refused at once (nobody listens on the port of this host) that thread waits for the next call, for ever.
+//
+static void* mqttConnector(void* arg)
+{
+  int rc = MOSQ_ERR_ERRNO;
+
+  (void) arg;
+
+  pthread_mutex_lock(&jobMutex);
+
+  while ((workerStop == false) && (rc != MOSQ_ERR_SUCCESS))
+  {
+    struct timespec until;
+
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 1;
+    while ((workerStop == false) && (pthread_cond_timedwait(&connectorCond, &jobMutex, &until) == 0))
+      ;
+
+    if (workerStop == false)
+    {
+      pthread_mutex_unlock(&jobMutex);
+      rc = mosquitto_reconnect_async(mosq);
+      pthread_mutex_lock(&jobMutex);
+    }
+  }
+
+  pthread_mutex_unlock(&jobMutex);
+  return NULL;
 }
 
 
@@ -1140,7 +1280,7 @@ static int mqttOpen(const char* uri)
 
   int rc = mosquitto_connect_async(mosq, host, port, 30);
 
-  if ((rc != MOSQ_ERR_SUCCESS) && (rc != MOSQ_ERR_ERRNO))   // ERRNO: not up yet - the loop retries
+  if ((rc != MOSQ_ERR_SUCCESS) && (rc != MOSQ_ERR_ERRNO))   // ERRNO: not up yet - mqttConnector goes on trying
   {
     COR_E("iotaul: cannot connect to %s: %s", serverDesc, mosquitto_strerror(rc));
     return BRIDGE_ERR;
@@ -1152,6 +1292,18 @@ static int mqttOpen(const char* uri)
     return BRIDGE_ERR;
   }
 
+  if (rc == MOSQ_ERR_ERRNO)
+  {
+    COR_W("iotaul: the MQTT server %s is not there yet - trying every second", serverDesc);
+
+    if (pthread_create(&connector, NULL, mqttConnector, NULL) != 0)
+    {
+      COR_E("iotaul: cannot start the thread that connects to the MQTT server");
+      return BRIDGE_ERR;
+    }
+    connectorUp = true;
+  }
+
   return BRIDGE_OK;
 }
 
@@ -1159,17 +1311,26 @@ static int mqttOpen(const char* uri)
 
 // -----------------------------------------------------------------------------
 //
-// iotaulExecutorOpen -
+// executorOpen - what iotaulExecutorOpen does, but for what a failure leaves behind
 //
-int iotaulExecutorOpen(CorNode* serverP, CorNode* southP, const BridgeBroker* _brokerP)
+static int executorOpen(CorNode* serverP, CorNode* southP)
 {
-  brokerP = _brokerP;
+  workerStop = false;
 
   CorNode* uriP  = (serverP != NULL) ? corTreeLookup(serverP, "uri")  : NULL;
   CorNode* portP = (southP  != NULL) ? corTreeLookup(southP,  "port") : NULL;
 
-  if ((uriP != NULL) && (uriP->type == CorString) && (mqttOpen(uriP->value.s) != BRIDGE_OK))
-    return BRIDGE_ERR;
+  if (uriP != NULL)
+  {
+    if (uriP->type != CorString)
+    {
+      COR_E("iotaul: server.uri - a string, mqtt://host[:port]");
+      return BRIDGE_ERR;
+    }
+
+    if (mqttOpen(uriP->value.s) != BRIDGE_OK)
+      return BRIDGE_ERR;
+  }
 
   if (portP != NULL)
   {
@@ -1184,7 +1345,6 @@ int iotaulExecutorOpen(CorNode* serverP, CorNode* southP, const BridgeBroker* _b
     southUp = true;
   }
 
-  workerStop = false;
   if (pthread_create(&worker, NULL, httpWorker, NULL) != 0)
   {
     COR_E("iotaul: cannot start the HTTP worker");
@@ -1203,15 +1363,27 @@ int iotaulExecutorOpen(CorNode* serverP, CorNode* southP, const BridgeBroker* _b
 //
 void iotaulExecutorClose(void)
 {
+  pthread_mutex_lock(&jobMutex);
+  workerStop = true;
+  pthread_cond_signal(&jobCond);
+  pthread_cond_signal(&connectorCond);
+  pthread_mutex_unlock(&jobMutex);
+
+  if (connectorUp == true)
+    pthread_join(connector, NULL);
+  connectorUp = false;
+
   if (workerUp == true)
-  {
-    pthread_mutex_lock(&jobMutex);
-    workerStop = true;
-    pthread_cond_signal(&jobCond);
-    pthread_mutex_unlock(&jobMutex);
     pthread_join(worker, NULL);
-    workerUp = false;
+  workerUp = false;
+
+  while (jobHead != NULL)                             // the worker is gone: what it had not come to
+  {
+    HttpJob* jobP = jobHead;
+    jobHead = jobP->next;
+    jobFree(jobP);
   }
+  jobTail = NULL;
 
   if (mosq != NULL)
   {
@@ -1231,7 +1403,26 @@ void iotaulExecutorClose(void)
   }
   pthread_mutex_unlock(&pendingMutex);
 
+  southUp = false;
   brokerP = NULL;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// iotaulExecutorOpen -
+//
+int iotaulExecutorOpen(CorNode* serverP, CorNode* southP, const BridgeBroker* _brokerP)
+{
+  brokerP = _brokerP;
+
+  int r = executorOpen(serverP, southP);
+
+  if (r != BRIDGE_OK)
+    iotaulExecutorClose();                          // libmosquitto's thread may be up already
+
+  return r;
 }
 
 

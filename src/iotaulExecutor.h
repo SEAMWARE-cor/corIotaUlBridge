@@ -64,11 +64,14 @@ extern char* iotaulPullDeliver(const char* apikey, const char* deviceId);
 
 // -----------------------------------------------------------------------------
 //
-// iotaulCommandResult - a command's answer in a measure (the payload's first group has '@'):
+// iotaulCommandResult - a command's answer in a measure (the first field of the payload's first group has '@'):
 // <deviceId>@<cmd>|<result> completes the oldest execution of that command on that device - its output the
 // result as text; <deviceId>@<cmd>|<key>=<value>|... an object of the pairs (texts)
 //
-extern void iotaulCommandResult(const char* apikey, const char* deviceId, const char* group, int len);
+// @return BRIDGE_OK (also when no execution waits for it), BRIDGE_BAD_INPUT (a field that is not <key>=<value>),
+//         BRIDGE_ERR (out of memory)
+//
+extern int iotaulCommandResult(const char* apikey, const char* deviceId, const char* group, int len);
 
 
 

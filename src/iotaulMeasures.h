@@ -49,7 +49,8 @@ extern int iotaulMeasureEndpointDel(const char* endpoint);
 // @param messageP   OUT, on anything but 200: the message
 //
 // @return 200, 400 (PARSE_ERROR: a group is not a measure), 404 (no DataChannel - no group: DEVICE_GROUP_NOT_FOUND, a
-//         group's devices but not this one: DEVICE_NOT_FOUND)
+//         group's devices but not this one: DEVICE_NOT_FOUND), 500 (INTERNAL_ERROR: out of memory, or the broker
+//         wrote nothing of a record - the measure is not stored)
 //
 extern int iotaulMeasure
 (

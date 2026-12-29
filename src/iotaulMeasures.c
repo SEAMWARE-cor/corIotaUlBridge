@@ -146,60 +146,96 @@ int iotaulMeasureEndpointDel(const char* endpoint)
 
 // -----------------------------------------------------------------------------
 //
-// endpointOf - the DataChannel a device's measure goes to: its own, else its group's. NULL: none - and then
-// *groupKnownP says whether the apikey has DataChannels of devices (DEVICE_NOT_FOUND) or none (no group)
+// endpointOf - the DataChannel a device's measure goes to: its own, else its group's, malloc'd in *endpointP.
+// BRIDGE_NOT_FOUND: none - *groupKnownP says whether the apikey has DataChannels of devices (DEVICE_NOT_FOUND) or none
+// (no group); BRIDGE_ERR: out of memory
 //
-static char* endpointOf(const char* apikey, const char* deviceId, bool* groupKnownP)
+static int endpointOf(const char* apikey, const char* deviceId, char** endpointP, bool* groupKnownP)
 {
-  char  device[512];
-  char* found      = NULL;
-  int   apikeyLen  = strlen(apikey);
+  const char* found     = NULL;
+  int         apikeyLen = strlen(apikey);
 
-  snprintf(device, sizeof(device), "%s/%s", apikey, deviceId);
+  *endpointP   = NULL;
   *groupKnownP = false;
 
   pthread_mutex_lock(&endpointMutex);
 
-  for (int ix = 0; (ix < endpoints) && (found == NULL); ix++)
+  for (int ix = 0; ix < endpoints; ix++)
   {
-    if (strcmp(endpointV[ix], device) == 0)
-      found = strdup(device);
+    const char* endpoint = endpointV[ix];
+
+    if (strncmp(endpoint, apikey, apikeyLen) != 0)
+      continue;
+
+    if (endpoint[apikeyLen] == '/')
+    {
+      *groupKnownP = true;
+
+      if (strcmp(&endpoint[apikeyLen + 1], deviceId) == 0)
+      {
+        found = endpoint;
+        break;
+      }
+    }
+    else if (endpoint[apikeyLen] == 0)
+      found = endpoint;
   }
 
-  for (int ix = 0; (ix < endpoints) && (found == NULL); ix++)
-  {
-    if (strcmp(endpointV[ix], apikey) == 0)
-      found = strdup(apikey);
-    else if ((strncmp(endpointV[ix], apikey, apikeyLen) == 0) && (endpointV[ix][apikeyLen] == '/'))
-      *groupKnownP = true;
-  }
+  int rc = (found != NULL) ? BRIDGE_OK : BRIDGE_NOT_FOUND;
+
+  if ((found != NULL) && ((*endpointP = strdup(found)) == NULL))
+    rc = BRIDGE_ERR;
 
   pthread_mutex_unlock(&endpointMutex);
-  return found;
+  return rc;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// isoParse - ISO 8601, YYYY-MM-DDThh:mm:ss[.frac](Z|+hh:mm|-hh:mm), as epoch nanoseconds; false: it is none
+// digitsAs - s begins with the form: a 'd' of it is a digit, any other character itself
+//
+static bool digitsAs(const char* s, const char* form)
+{
+  for (; *form != 0; s++, form++)
+  {
+    if ((*form == 'd') ? ((*s < '0') || (*s > '9')) : (*s != *form))
+      return false;
+  }
+
+  return true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// isoParse - ISO 8601, YYYY-MM-DDThh:mm:ss[.frac](Z|+hh:mm|-hh:mm), as epoch nanoseconds; false: it is none, or not a
+// time that 64 bits of nanoseconds can say (1677 - 2262)
 //
 static bool isoParse(const char* s, int64_t* nsP)
 {
-  struct tm tm;
-  int       n = 0;
+  static const char daysV[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+  struct tm         tm;
+
+  if (digitsAs(s, "dddd-dd-ddTdd:dd:dd") == false)
+    return false;
 
   memset(&tm, 0, sizeof(tm));
+  sscanf(s, "%4d-%2d-%2dT%2d:%2d:%2d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec);
 
-  if (sscanf(s, "%4d-%2d-%2dT%2d:%2d:%2d%n", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec, &n) != 6)
+  if ((tm.tm_mon < 1) || (tm.tm_mon > 12) || (tm.tm_hour > 23) || (tm.tm_min > 59) || (tm.tm_sec > 60))
     return false;
 
-  if ((n != 19) || (tm.tm_mon < 1) || (tm.tm_mon > 12) || (tm.tm_mday < 1) || (tm.tm_mday > 31) ||
-      (tm.tm_hour > 23) || (tm.tm_min > 59) || (tm.tm_sec > 60))
+  bool leapYear = ((tm.tm_year % 4) == 0) && (((tm.tm_year % 100) != 0) || ((tm.tm_year % 400) == 0));
+  int  days     = daysV[tm.tm_mon - 1] + (((tm.tm_mon == 2) && (leapYear == true)) ? 1 : 0);
+
+  if ((tm.tm_mday < 1) || (tm.tm_mday > days))
     return false;
 
-  const char* cP   = &s[n];
-  int64_t     frac = 0;
+  const char* cP     = &s[19];
+  int64_t     frac   = 0;
   int         digits = 0;
 
   if (*cP == '.')
@@ -224,11 +260,13 @@ static bool isoParse(const char* s, int64_t* nsP)
 
   if (*cP == 'Z')
     cP++;
-  else if ((*cP == '+') || (*cP == '-'))
+  else if (((*cP == '+') || (*cP == '-')) && (digitsAs(&cP[1], "dd:dd") == true))
   {
     int hh, mm;
 
-    if ((sscanf(cP + 1, "%2d:%2d", &hh, &mm) != 2) || (strlen(cP) != 6) || (hh > 23) || (mm > 59))
+    sscanf(&cP[1], "%2d:%2d", &hh, &mm);
+
+    if ((hh > 23) || (mm > 59))
       return false;
 
     offset = ((*cP == '+') ? 1 : -1) * (hh * 3600 + mm * 60);
@@ -243,9 +281,12 @@ static bool isoParse(const char* s, int64_t* nsP)
   tm.tm_year -= 1900;
   tm.tm_mon  -= 1;
 
-  time_t secs = timegm(&tm);
+  int64_t secs = (int64_t) timegm(&tm) - offset;
 
-  *nsP = ((int64_t) secs - offset) * 1000000000LL + frac;
+  if ((secs <= INT64_MIN / 1000000000LL) || (secs >= INT64_MAX / 1000000000LL))
+    return false;
+
+  *nsP = secs * 1000000000LL + frac;
   return true;
 }
 
@@ -293,11 +334,16 @@ static int recordCompare(const void* a, const void* b)
 //
 // recordMake - a measure object as the record the DataChannel maps: the device's keys, 'id' and 'type'
 // renamed measure_id / measure_type (as iotagent-ul does), TimeInstant taken out as the record's time,
-// and @deviceId / @apikey added
+// and @deviceId / @apikey added. NULL: out of memory
 //
 static CorNode* recordMake(CorAlloc* kaP, CorNode* measureP, const char* apikey, const char* deviceId, int64_t defaultTime, int64_t* timeP)
 {
-  CorNode* recordP = corTreeObject(kaP, NULL);
+  CorNode* recordP   = corTreeObject(kaP, NULL);
+  CorNode* deviceIdP = corTreeString(kaP, "@deviceId", deviceId);
+  CorNode* apikeyP   = corTreeString(kaP, "@apikey",   apikey);
+
+  if ((recordP == NULL) || (deviceIdP == NULL) || (apikeyP == NULL))
+    return NULL;
 
   *timeP = defaultTime;
 
@@ -327,8 +373,8 @@ static CorNode* recordMake(CorAlloc* kaP, CorNode* measureP, const char* apikey,
     corTreeChildAdd(recordP, copyP);
   }
 
-  corTreeChildAdd(recordP, corTreeString(kaP, "@deviceId", deviceId));
-  corTreeChildAdd(recordP, corTreeString(kaP, "@apikey",   apikey));
+  corTreeChildAdd(recordP, deviceIdP);
+  corTreeChildAdd(recordP, apikeyP);
 
   return recordP;
 }
@@ -337,7 +383,8 @@ static CorNode* recordMake(CorAlloc* kaP, CorNode* measureP, const char* apikey,
 
 // -----------------------------------------------------------------------------
 //
-// jsonOrString - a field as iotagent-ul reads a value: JSON when it is JSON, else the text as a string
+// jsonOrString - a field as iotagent-ul reads a value: JSON when it is JSON, else the text as a string; NULL: out of
+// memory
 //
 static CorNode* jsonOrString(CorAlloc* kaP, CorJson* cjP, const char* text, int len, const char* name)
 {
@@ -347,15 +394,18 @@ static CorNode* jsonOrString(CorAlloc* kaP, CorJson* cjP, const char* text, int 
   if ((copy == NULL) || (keep == NULL))
     return NULL;
 
-  memcpy(copy, text, len);
-  memcpy(keep, text, len);
+  if (len > 0)                                        // an empty message has no payload to copy: NULL
+  {
+    memcpy(copy, text, len);
+    memcpy(keep, text, len);
+  }
   copy[len] = 0;
   keep[len] = 0;
 
   CorNode* valueP = (len > 0) ? corJsonParse(cjP, copy) : NULL;
 
   if (valueP == NULL)
-    return corTreeString(kaP, name, keep);
+    return (cjP->status != CorJsonAllocError) ? corTreeString(kaP, name, keep) : NULL;
 
   valueP->name = (char*) name;
   return valueP;
@@ -365,22 +415,22 @@ static CorNode* jsonOrString(CorAlloc* kaP, CorJson* cjP, const char* text, int 
 
 // -----------------------------------------------------------------------------
 //
-// groupRecord - one measure group, <key>|<value>|... - after a timestamp when it has an even number of bars
-// (ulParser.parseMeasure) - as a measure object: each value JSON when it is JSON, else a string; the timestamp
-// its TimeInstant. NULL: not a measure group (an odd number of fields, an empty one)
+// groupParse - one measure group, <key>|<value>|... - after a timestamp when it has an even number of bars
+// (ulParser.parseMeasure) - into a measure object: each value JSON when it is JSON, else a string; the timestamp its
+// TimeInstant.
 //
-static CorNode* groupRecord(CorAlloc* kaP, CorJson* cjP, char* group)
+// BRIDGE_OK; BRIDGE_BAD_INPUT: not a measure group (an odd number of fields, an empty one); BRIDGE_ERR: out of memory
+//
+static int groupParse(CorAlloc* kaP, CorJson* cjP, char* group, CorNode* measureP)
 {
-  int bars = 0;
+  char* timestamp = NULL;
+  int   bars      = 0;
 
   for (char* cP = group; *cP != 0; cP++)
   {
     if (*cP == '|')
       bars++;
   }
-
-  CorNode* measureP  = corTreeObject(kaP, NULL);
-  char*    timestamp = NULL;
 
   if ((bars > 0) && ((bars % 2) == 0))
   {
@@ -394,38 +444,44 @@ static CorNode* groupRecord(CorAlloc* kaP, CorJson* cjP, char* group)
     char* value = strchr(field, '|');
 
     if ((value == NULL) || (field == value))          // a key without a value, or an empty key
-      return NULL;
+      return BRIDGE_BAD_INPUT;
 
     *value++ = 0;
-
     char* next = strchr(value, '|');
 
     if (next != NULL)
       *next++ = 0;
 
     if (value[0] == 0)                                // an empty value
-      return NULL;
+      return BRIDGE_BAD_INPUT;
 
     CorNode* valueP = jsonOrString(kaP, cjP, value, strlen(value), field);
 
     if (valueP == NULL)
-      return NULL;
+      return BRIDGE_ERR;
 
     corTreeChildAdd(measureP, valueP);
     field = next;
   }
 
-  if (timestamp != NULL)
-    corTreeChildAdd(measureP, corTreeString(kaP, "TimeInstant", timestamp));
+  if ((timestamp != NULL) && (timestamp[0] != 0))
+  {
+    CorNode* timeP = corTreeString(kaP, "TimeInstant", timestamp);
 
-  return measureP;
+    if (timeP == NULL)
+      return BRIDGE_ERR;
+
+    corTreeChildAdd(measureP, timeP);
+  }
+
+  return BRIDGE_OK;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// recordSend - a record to the broker, on the DataChannel's endpoint
+// recordSend - a record to the broker, on the DataChannel's endpoint; BRIDGE_ERR: nothing of it was written
 //
 static int recordSend(const char* endpoint, CorNode* recordP, int64_t time)
 {
@@ -442,6 +498,33 @@ static int recordSend(const char* endpoint, CorNode* recordP, int64_t time)
   COR_V("iotaul: record on %s (%d): %s", endpoint, r, json);
   free(json);
   return r;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// notTaken - the measure could not be handed over: out of memory, or the broker wrote nothing of it. The device is told -
+// it still has the measure, and can send it again
+//
+static int notTaken(const char** nameP, char* message, int messageSize)
+{
+  *nameP = "INTERNAL_ERROR";
+  snprintf(message, messageSize, "the measure could not be stored");
+  return 500;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// parseError - a group that is no measure, and no command's answer: iotagent-ul's error, naming it
+//
+static int parseError(const char** nameP, char* message, int messageSize, const char* group, int len)
+{
+  *nameP = "PARSE_ERROR";
+  snprintf(message, messageSize, "There was a syntax error in the Ultralight request: Parsing group:%.*s", (len < 255) ? len : 255, group);
+  return 400;
 }
 
 
@@ -471,21 +554,34 @@ int iotaulMeasure
   {
     const char* group = ((len > 0) && (body[0] == '|')) ? &body[1] : body;
     int         left  = len - (int) (group - body);
-    const char* hashP = memchr(group, '#', left);
-    int         gLen  = (hashP != NULL) ? (int) (hashP - group) : left;
-    const char* at    = memchr(group, '@', gLen);
+    int         gLen  = 0;                            // the group's, and its first field's: a value may have a '@'
+    int         fLen;
 
-    if ((at != NULL) && (at > group))
+    while ((gLen < left) && (group[gLen] != '#'))
+      gLen++;
+
+    for (fLen = 0; (fLen < gLen) && (group[fLen] != '|'); fLen++)
+      ;
+
+    if ((fLen > 1) && (memchr(&group[1], '@', fLen - 1) != NULL))
     {
-      iotaulCommandResult(apikey, deviceId, group, gLen);
-      return 200;
+      int r = iotaulCommandResult(apikey, deviceId, group, gLen);
+
+      if (r == BRIDGE_BAD_INPUT)
+        return parseError(nameP, message, messageSize, group, gLen);
+
+      return (r == BRIDGE_OK) ? 200 : notTaken(nameP, message, messageSize);
     }
   }
 
   bool  groupKnown;
-  char* endpoint = endpointOf(apikey, deviceId, &groupKnown);
+  char* endpoint;
+  int   rc = endpointOf(apikey, deviceId, &endpoint, &groupKnown);
 
-  if (endpoint == NULL)
+  if (rc == BRIDGE_ERR)
+    return notTaken(nameP, message, messageSize);
+
+  if (rc == BRIDGE_NOT_FOUND)
   {
     if (groupKnown == true)
     {
@@ -517,104 +613,97 @@ int iotaulMeasure
   corAllocBufferInit(&ka, buf, sizeof(buf), 16 * 1024, NULL, "iotaul measure");
   corJsonCreate(&cj, &ka);
 
-  int status = 200;
+  int     status  = 200;
+  bool    taken   = true;                             // false: out of memory, or the broker wrote nothing of a record
+  int     records = 1;                                // one per group
 
-  if (attrName != NULL)
+  for (int ix = 0; (attrName == NULL) && (ix < len); ix++)
   {
-    //
-    // A single measure (.../attrs/<name>): the value JSON when it is JSON, else the text
-    //
-    CorNode* measureP = corTreeObject(&ka, NULL);
-    CorNode* valueP   = jsonOrString(&ka, &cj, body, len, attrName);
-    int64_t  time;
+    if (body[ix] == '#')
+      records++;
+  }
 
-    if (valueP != NULL)
-    {
-      corTreeChildAdd(measureP, valueP);
+  //
+  // <group>#<group>#...: every group parsed before any is handed over - one that is not a measure refuses the payload,
+  // as iotagent-ul's parser throws for it. A single measure (.../attrs/<name>): the value, JSON when it is JSON, else the
+  // text
+  //
+  char*       text    = corAlloc(&ka, len + 1);
+  Record*     recordV = calloc(records, sizeof(Record));
+  char*       group   = text;
+  const char* groupP  = body;                         // the group as it came: the parser writes into the other
 
-      CorNode* recordP = recordMake(&ka, measureP, apikey, deviceId, defaultTime, &time);
-
-      if (recordP != NULL)
-        recordSend(endpoint, recordP, time);
-    }
+  if ((text != NULL) && (recordV != NULL))
+  {
+    if (len > 0)                                      // an empty message has no payload to copy: NULL
+      memcpy(text, body, len);
+    text[len] = 0;
   }
   else
+    taken = false;
+
+  for (int ix = 0; (ix < records) && (status == 200) && (taken == true); ix++)
   {
-    //
-    // <group>#<group>#...: every group parsed before any is handed over - one that is not a measure refuses
-    // the payload, as iotagent-ul's parser throws for it. One record per group, in ascending time order.
-    //
-    char* text = corAlloc(&ka, len + 1);
-    int   count = 1;
+    CorNode* measureP = corTreeObject(&ka, NULL);
+    int      r        = BRIDGE_ERR;
 
-    if (text != NULL)
+    if ((measureP != NULL) && (attrName != NULL))
     {
-      memcpy(text, body, len);
-      text[len] = 0;
+      CorNode* valueP = jsonOrString(&ka, &cj, body, len, attrName);
 
-      for (int ix = 0; ix < len; ix++)
+      if (valueP != NULL)
       {
-        if (text[ix] == '#')
-          count++;
+        corTreeChildAdd(measureP, valueP);
+        r = BRIDGE_OK;
       }
     }
-
-    Record* recordV = (text != NULL) ? calloc(count, sizeof(Record)) : NULL;
-    int     records = 0;
-
-    for (char* group = text; (group != NULL) && (recordV != NULL); )
+    else if (measureP != NULL)
     {
-      char* next = strchr(group, '#');
+      int gLen = strcspn(group, "#");
+      int skip = (group[0] == '|') ? 1 : 0;
 
-      if (next != NULL)
-        *next++ = 0;
+      group[gLen] = 0;
+      r = groupParse(&ka, &cj, &group[skip], measureP);
 
-      if (group[0] == '|')
-        group++;
+      if (r == BRIDGE_BAD_INPUT)
+        status = parseError(nameP, message, messageSize, &groupP[skip], gLen - skip);
 
-      char     shown[256];                            // the group as it came: the parser writes into it
+      group  += gLen + 1;
+      groupP += gLen + 1;
 
-      snprintf(shown, sizeof(shown), "%s", group);
+      CorNode* tiP = (timeForced == true) ? corTreeLookup(measureP, "TimeInstant") : NULL;
 
-      CorNode* measureP = groupRecord(&ka, &cj, group);
-
-      if (measureP == NULL)
-      {
-        *nameP = "PARSE_ERROR";
-        snprintf(message, messageSize, "There was a syntax error in the Ultralight request: Parsing group:%s", shown);
-        status = 400;
-        break;
-      }
-
-      if (timeForced == true)
-      {
-        CorNode* tiP = corTreeLookup(measureP, "TimeInstant");
-
-        if (tiP != NULL)
-          corTreeChildRemove(measureP, tiP);
-      }
-
-      recordV[records].nodeP = recordMake(&ka, measureP, apikey, deviceId, defaultTime, &recordV[records].time);
-      recordV[records].ix    = records;
-
-      if (recordV[records].nodeP != NULL)
-        records++;
-
-      group = next;
+      if (tiP != NULL)
+        corTreeChildRemove(measureP, tiP);
     }
 
-    if (status == 200)
+    if (r == BRIDGE_OK)
     {
-      if (records > 1)
-        qsort(recordV, records, sizeof(Record), recordCompare);
-
-      for (int ix = 0; ix < records; ix++)
-        recordSend(endpoint, recordV[ix].nodeP, recordV[ix].time);
+      recordV[ix].nodeP = recordMake(&ka, measureP, apikey, deviceId, defaultTime, &recordV[ix].time);
+      recordV[ix].ix    = ix;
     }
 
-    free(recordV);
+    taken = (r == BRIDGE_BAD_INPUT) || (recordV[ix].nodeP != NULL);
   }
 
+  //
+  // In ascending time order
+  //
+  if ((status == 200) && (taken == true))
+  {
+    qsort(recordV, records, sizeof(Record), recordCompare);
+
+    for (int ix = 0; ix < records; ix++)
+    {
+      if (recordSend(endpoint, recordV[ix].nodeP, recordV[ix].time) == BRIDGE_ERR)
+        taken = false;
+    }
+  }
+
+  if (taken == false)
+    status = notTaken(nameP, message, messageSize);
+
+  free(recordV);
   corAllocBufferReset(&ka, false);
   free(endpoint);
   return status;
